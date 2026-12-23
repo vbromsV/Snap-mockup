@@ -20,15 +20,24 @@
   const frame = $('#frame');
   const stage = $('#stage');
   const hint = $('#hint');
+  const trash = $('#trash');
 
+  // Delar upp text i hela tecken, så att emoji aldrig klyvs på mitten
+  const segmenter = window.Intl && Intl.Segmenter ? new Intl.Segmenter('sv') : null;
+  const letters = (t) => (segmenter ? Array.from(segmenter.segment(t), (x) => x.segment) : Array.from(t));
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const buzz = () => { try { if (navigator.vibrate) navigator.vibrate(12); } catch (_) {} };
+
+  const BAR_HINT = 'Skriv din text här'; // visas i tomma textrader men följer aldrig med i sparad bild
   let uid = 1;
   const newBar = (text = '', y = 0.62) => ({ id: uid++, text, y });
 
   const defaults = () => ({
     format: 'pixel',
-    bars: [newBar('Skriv din text här', 0.62)],
+    bars: [newBar('', 0.62)],
     stickers: [],
     textSize: 46,
+    pen: { color: '#ff3b30', size: 18 },
     sender: { name: 'Alex', time: '2 min', color: '#f7c948', avatar: null },
     ui: {
       status: true, clock: '14:32', battery: 78,
@@ -46,13 +55,27 @@
   let img = null;            // uppladdad bild
   let imgT = null;           // { x, y, s, r } – mittpunkt, skala, rotation (radianer)
   let avatarImg = null;
+  let strokes = [];          // ritade streck: { color, size, pts: [[x, y], …] } med x och y som andel av bilden
 
   // ---------- Spara/läsa inställningar lokalt ----------
-  function persist() {
+  let persistTimer = null;
+  let resetting = false;
+  function persistNow() {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+    if (resetting) return;
     try {
-      localStorage.setItem(STORE_KEY, JSON.stringify(state));
+      // fält som börjar med _ är tillfälliga mått och sparas inte
+      localStorage.setItem(STORE_KEY, JSON.stringify(state, (k, v) => (k[0] === '_' ? undefined : v)));
     } catch (e) { /* t.ex. privat läge – ignorera */ }
   }
+  function persist() {
+    clearTimeout(persistTimer);
+    persistTimer = setTimeout(persistNow, 300);
+  }
+  const persistPending = () => { if (persistTimer) persistNow(); };
+  window.addEventListener('pagehide', persistPending);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) persistPending(); });
   function restore() {
     try {
       const raw = localStorage.getItem(STORE_KEY);
@@ -63,16 +86,104 @@
         ...d, ...s,
         sender: { ...d.sender, ...(s.sender || {}) },
         ui: { ...d.ui, ...(s.ui || {}) },
-        bars: Array.isArray(s.bars) ? s.bars.map(b => ({ id: uid++, text: String(b.text || ''), y: +b.y || 0.5 })) : d.bars,
+        pen: { ...d.pen, ...(s.pen || {}) },
+        // äldre versioner sparade tipstexten som riktig text
+        bars: Array.isArray(s.bars) ? s.bars.map(b => ({ id: uid++, text: b.text === BAR_HINT ? '' : String(b.text || ''), y: +b.y || 0.5 })) : d.bars,
         stickers: Array.isArray(s.stickers) ? s.stickers.map(cleanSticker).filter(Boolean) : [],
       };
       if (!FORMATS[state.format]) state.format = 'pixel';
-      if (state.sender.avatar) {
-        const a = new Image();
-        a.onload = () => { avatarImg = a; drawAvatarPreview(); requestDraw(); };
-        a.src = state.sender.avatar;
-      }
+      loadAvatar();
     } catch (e) { /* trasig data – kör med standardvärden */ }
+  }
+  function loadAvatar() {
+    const src = state.sender.avatar;
+    if (!src) { avatarImg = null; drawAvatarPreview(); requestDraw(); return; }
+    const a = new Image();
+    a.onload = () => {
+      if (state.sender.avatar !== src) return; // hann bytas
+      avatarImg = a; drawAvatarPreview(); requestDraw();
+    };
+    a.src = src;
+  }
+
+  // ---------- Ångra & gör om ----------
+  // Före varje ändring sparas en ögonblicksbild. Snabba ändringar i samma fält blir ett enda steg.
+  const HISTORY_MAX = 60;
+  let undoStack = [], redoStack = [];
+  let lastKey = null, lastKeyTime = 0;
+  const bitmaps = new Set(); // inlästa bilder som tar minne
+
+  const snapshot = () => ({
+    img, imgT: imgT && { ...imgT }, strokes: strokes.slice(),
+    format: state.format, textSize: state.textSize,
+    bars: state.bars.map(({ id, text, y }) => ({ id, text, y })),
+    stickers: state.stickers.map((st) => ({ ...st })),
+    sender: { ...state.sender }, ui: { ...state.ui },
+  });
+  const plain = (h) => JSON.stringify([h.imgT, h.format, h.textSize, h.bars, h.stickers, h.ui, h.sender],
+    (k, v) => (k[0] === '_' || k === 'avatar' ? undefined : v));
+  const sameSnap = (a, b) => a.img === b.img && a.sender.avatar === b.sender.avatar &&
+    a.strokes.length === b.strokes.length && a.strokes.every((x, i) => x === b.strokes[i]) && plain(a) === plain(b);
+
+  function pushUndo(snap) {
+    const top = undoStack[undoStack.length - 1];
+    if (!top || !sameSnap(top, snap)) undoStack.push(snap);
+    if (undoStack.length > HISTORY_MAX) undoStack.shift();
+    redoStack = [];
+    historyChanged();
+  }
+  // Anropas precis innan något ändras
+  function checkpoint(key = null) {
+    const now = Date.now();
+    const again = key && key === lastKey && now - lastKeyTime < 1500;
+    lastKey = key; lastKeyTime = now;
+    if (!again) pushUndo(snapshot());
+  }
+  function historyChanged() {
+    $('#undoBtn').disabled = !undoStack.length;
+    $('#redoBtn').disabled = !redoStack.length;
+    // släpp bilder som inte längre går att ångra tillbaka till
+    const used = new Set([img, ...undoStack.map((h) => h.img), ...redoStack.map((h) => h.img)]);
+    bitmaps.forEach((b) => { if (!used.has(b)) { bitmaps.delete(b); if (b.close) b.close(); } });
+  }
+  function stepHistory(from, to) {
+    blurField();
+    const now = snapshot();
+    let h = from.pop();
+    while (h && sameSnap(h, now)) h = from.pop(); // hoppa över steg utan skillnad
+    lastKey = null;
+    if (h) {
+      to.push(now);
+      const avatarChanged = h.sender.avatar !== state.sender.avatar;
+      img = h.img;
+      imgT = h.imgT && { ...h.imgT };
+      strokes = h.strokes.slice();
+      inkDirty = true;
+      state.format = h.format;
+      state.textSize = h.textSize;
+      state.bars = h.bars.map((b) => ({ ...b }));
+      state.stickers = h.stickers.map((st) => ({ ...st }));
+      state.sender = { ...h.sender };
+      state.ui = { ...h.ui };
+      if (!state.bars.some((b) => b.id === selectedBarId)) selectedBarId = null;
+      if (!selectedSticker()) selectedStickerId = null;
+      setupCanvasSize();
+      syncFields();
+      renderBarList();
+      renderStickerPanel();
+      if (avatarChanged) loadAvatar(); else drawAvatarPreview();
+      persist();
+      requestDraw();
+    }
+    historyChanged();
+  }
+  $('#undoBtn').addEventListener('click', () => stepHistory(undoStack, redoStack));
+  $('#redoBtn').addEventListener('click', () => stepHistory(redoStack, undoStack));
+
+  // Stänger tangentbordet, så att nästa bokstav inte hamnar i fel fält
+  function blurField() {
+    const el = document.activeElement;
+    if (el && /^(TEXTAREA|INPUT)$/.test(el.tagName)) el.blur();
   }
 
   // ---------- Storlek ----------
@@ -89,12 +200,13 @@
 
   function layoutFrame() {
     const { w, h } = F();
-    const sw = stage.clientWidth - 32;
-    const sh = stage.clientHeight - 20;
+    const sw = stage.clientWidth - 24;
+    const sh = stage.clientHeight - 12;
     if (sw <= 0 || sh <= 0) return;
     const scale = Math.min(sw / w, sh / h);
     frame.style.width = Math.floor(w * scale) + 'px';
     frame.style.height = Math.floor(h * scale) + 'px';
+    showPenDot();
   }
 
   // ---------- Rita ----------
@@ -133,6 +245,9 @@
       c.fillText('välja en bild', W / 2, H / 2 + 40 * u);
     }
 
+    // Ritade streck
+    drawInk(c, W, H, u);
+
     // Textrader
     drawBars(c, W, H, u, forExport);
 
@@ -140,10 +255,66 @@
     drawStickers(c, W, H, u, forExport);
 
     // Gränssnitt (ovanpå)
-    const topY = drawStatusBar(c, W, H, u);
+    const topY = F().topInset * u;
+    if (state.ui.top) drawTopShade(c, W, u, topY); // under klockan, annars blir den grå
+    if (state.ui.status) drawStatusBar(c, W, u);
     if (state.ui.top) drawHeader(c, W, H, u, topY);
     if (state.ui.bottom) drawFooter(c, W, H, u);
 
+    if (!forExport) drawGuides(c, W, H, u);
+    c.restore();
+  }
+
+  // ---------- Ritpennan ----------
+  // Färdiga streck ligger i ett eget lager, så att allt är snabbt även med många streck
+  const ink = document.createElement('canvas');
+  let inkDirty = true;
+  let liveStroke = null; // strecket som ritas just nu
+
+  function drawStroke(c, st, W, H, u) {
+    const p = st.pts;
+    c.strokeStyle = c.fillStyle = st.color;
+    c.lineWidth = st.size * u;
+    c.lineCap = c.lineJoin = 'round';
+    c.beginPath();
+    if (p.length === 1) {
+      c.arc(p[0][0] * W, p[0][1] * H, st.size * u / 2, 0, Math.PI * 2);
+      c.fill();
+      return;
+    }
+    c.moveTo(p[0][0] * W, p[0][1] * H);
+    for (let i = 1; i < p.length - 1; i++) {
+      // mjuk kurva genom mittpunkterna
+      c.quadraticCurveTo(p[i][0] * W, p[i][1] * H, (p[i][0] + p[i + 1][0]) / 2 * W, (p[i][1] + p[i + 1][1]) / 2 * H);
+    }
+    c.lineTo(p[p.length - 1][0] * W, p[p.length - 1][1] * H);
+    c.stroke();
+  }
+
+  function drawInk(c, W, H, u) {
+    if (strokes.length) {
+      if (inkDirty || ink.width !== W || ink.height !== H) {
+        ink.width = W; ink.height = H; // tömmer också lagret
+        const ic = ink.getContext('2d');
+        strokes.forEach((st) => drawStroke(ic, st, W, H, u));
+        inkDirty = false;
+      }
+      c.drawImage(ink, 0, 0);
+    }
+    if (liveStroke) { c.save(); drawStroke(c, liveStroke, W, H, u); c.restore(); }
+  }
+
+  // Hjälplinjer medan något flyttas eller roteras: { x, y, r: { x, y } }
+  let guides = null;
+  function drawGuides(c, W, H, u) {
+    if (!guides) return;
+    c.save();
+    c.strokeStyle = 'rgba(255,252,0,0.95)';
+    c.lineWidth = 4 * u;
+    const line = (x1, y1, x2, y2) => { c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2); c.stroke(); };
+    if (guides.x) line(W / 2, 0, W / 2, H);
+    if (guides.y) line(0, H / 2, W, H / 2);
+    if (guides.r) { c.setLineDash([18 * u, 14 * u]); line(0, guides.r.y, W, guides.r.y); }
     c.restore();
   }
 
@@ -159,7 +330,7 @@
           // ett enda väldigt långt ord – bryt på tecken
           if (!line && c.measureText(word).width > maxW) {
             let chunk = '';
-            for (const ch of word) {
+            for (const ch of letters(word)) {
               if (c.measureText(chunk + ch).width > maxW && chunk) { out.push(chunk); chunk = ch; }
               else chunk += ch;
             }
@@ -183,8 +354,9 @@
     c.textAlign = 'center';
     c.textBaseline = 'middle';
     for (const bar of state.bars) {
-      const text = bar.text.trim() ? bar.text : (forExport ? '' : ' ');
-      if (!bar.text.trim() && forExport) { bar._box = null; continue; }
+      const empty = !bar.text.trim();
+      if (empty && forExport) continue;
+      const text = empty ? BAR_HINT : bar.text;
       const lines = wrapLines(c, text, W - 80 * u);
       const bh = lines.length * lh + padY * 2;
       const cy = bar.y * H;
@@ -193,7 +365,7 @@
 
       c.fillStyle = 'rgba(0,0,0,0.58)';
       c.fillRect(0, top, W, bh);
-      c.fillStyle = '#fff';
+      c.fillStyle = empty ? 'rgba(255,255,255,0.5)' : '#fff';
       lines.forEach((ln, i) => {
         c.fillText(ln, W / 2, top + padY + lh * i + lh / 2 + size * 0.03);
       });
@@ -210,7 +382,7 @@
   }
 
   // ---------- Stickers ----------
-  // Typsnitt som finns inbakade i appen (mappen fonts/, fri licens OFL)
+  // Typsnitt som finns inbakade i appen (mappen fonts/)
   const STICKER_FONTS = [
     { id: 'sans',     label: 'Klassisk', family: FONT,                  weight: 800, style: 'normal' },
     { id: 'anton',    label: 'Rubrik',   family: '"Anton"',             weight: 400, style: 'normal', file: 'anton' },
@@ -312,8 +484,9 @@
 
   function drawStickers(c, W, H, u, forExport) {
     for (const st of state.stickers) {
-      if (!st.text.trim()) { st._w = st._h = 0; if (forExport) continue; }
+      if (!st.text.trim() && forExport) continue;
       c.save();
+      if (st === trashing) c.globalAlpha = 0.45;
       c.translate(st.x * W, st.y * H);
       c.rotate(st.r);
       c.scale(st.s, st.s);
@@ -351,10 +524,8 @@
   const selectedSticker = () => state.stickers.find((x) => x.id === selectedStickerId) || null;
 
   // Statusfält i Android-stil: klocka till vänster, wifi, mobilnät och batteri till höger.
-  // Returnerar y där avsändarraden börjar.
-  function drawStatusBar(c, W, H, u) {
+  function drawStatusBar(c, W, u) {
     const inset = F().topInset * u;
-    if (!state.ui.status) return inset;
     const cy = inset * 0.5;
     c.save();
     c.fillStyle = '#fff';
@@ -407,18 +578,20 @@
     c.closePath();
     c.fill();
     c.restore();
-    return inset;
   }
 
-  function drawHeader(c, W, H, u, topY) {
+  // Svag mörk toning överst så att vit text syns på ljusa bilder
+  function drawTopShade(c, W, u, topY) {
     const y0 = topY + 10 * u;
-    // svag mörk toning för läsbarhet
     const g = c.createLinearGradient(0, 0, 0, y0 + 220 * u);
     g.addColorStop(0, 'rgba(0,0,0,0.38)');
     g.addColorStop(1, 'rgba(0,0,0,0)');
     c.fillStyle = g;
     c.fillRect(0, 0, W, y0 + 220 * u);
+  }
 
+  function drawHeader(c, W, H, u, topY) {
+    const y0 = topY + 10 * u;
     const d = 104 * u;
     const ax = 36 * u, ay = y0;
     drawAvatar(c, ax, ay, d);
@@ -461,7 +634,7 @@
       const iw = avatarImg.naturalWidth * s, ih = avatarImg.naturalHeight * s;
       c.drawImage(avatarImg, x + (d - iw) / 2, y + (d - ih) / 2, iw, ih);
     } else {
-      const initial = (state.sender.name || '?').trim().charAt(0).toUpperCase() || '?';
+      const initial = (letters((state.sender.name || '').trim())[0] || '?').toUpperCase();
       c.fillStyle = readableOn(state.sender.color);
       c.font = `700 ${d * 0.46}px ${FONT}`;
       c.textAlign = 'center';
@@ -571,9 +744,9 @@
 
   function ellipsis(c, text, maxW) {
     if (c.measureText(text).width <= maxW) return text;
-    let t = text;
-    while (t.length > 1 && c.measureText(t + '…').width > maxW) t = t.slice(0, -1);
-    return t + '…';
+    const t = letters(text);
+    while (t.length > 1 && c.measureText(t.join('') + '…').width > maxW) t.pop();
+    return t.join('') + '…';
   }
 
   function readableOn(hex) {
@@ -633,18 +806,26 @@
         } catch (e) { /* använd originalbilden */ }
       }
       if (out !== im) { out.naturalWidth = out.width; out.naturalHeight = out.height; }
-      cb(out, url);
+      URL.revokeObjectURL(url);
+      cb(out);
     };
     im.onerror = () => { URL.revokeObjectURL(url); alert('Kunde inte läsa bilden. Prova en annan bild (JPG eller PNG).'); };
     im.src = url;
   }
 
   // ---------- Pekgester ----------
+  // Ett finger börjar flytta först när det rört sig en bit. Innan dess kan det vara ett tryck,
+  // eller första fingret i ett nyp, och då ska inget annat hinna markeras eller flyttas.
+  const DRAG_START = 7;   // skärmpixlar
+  const SNAP = 6;         // skärmpixlar från mitten
+  const SNAP_ANGLE = 4 * Math.PI / 180;
+  const TRASH = { x: 0.5, y: 0.92, r: 38 }; // samma läge som #trash i style.css
+
   const pointers = new Map();
   let gesture = null;
   let tapCandidate = null;
-  let lastGesture = null;
-  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  let before = null;      // ögonblicksbild från när första fingret sattes ner, för Ångra
+  let trashing = null;    // sticker som hålls över papperskorgen
 
   function toCanvas(e) {
     const rect = canvas.getBoundingClientRect();
@@ -655,6 +836,7 @@
       cx: e.clientX, cy: e.clientY,
     };
   }
+  const pxToCanvas = () => F().w / (canvas.getBoundingClientRect().width || 1);
 
   function barAt(p) {
     // sök uppifrån (sist ritad = överst)
@@ -665,140 +847,240 @@
     return null;
   }
 
-  function beginGesture() {
+  const nearCenter = (v, size) => Math.abs(v - size / 2) <= SNAP * pxToCanvas();
+  const nearStraight = (r) => { const q = Math.PI / 2; return Math.abs(r - Math.round(r / q) * q) <= SNAP_ANGLE; };
+  const straight = (r) => { const q = Math.PI / 2; return nearStraight(r) ? Math.round(r / q) * q : r; };
+
+  // Visar hjälplinjer och vibrerar till när något precis har fastnat
+  function setSnap(now) {
+    const was = gesture.snap;
+    if (was && ((now.x && !was.x) || (now.y && !was.y) || (now.r && !was.r))) buzz();
+    gesture.snap = now;
+    guides = now;
+  }
+
+  function twoFingers([a, b]) {
+    return {
+      m: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
+      d: Math.hypot(b.x - a.x, b.y - a.y) || 1,
+      a: Math.atan2(b.y - a.y, b.x - a.x),
+    };
+  }
+
+  // continued = ett finger är kvar efter ett nyp
+  function beginGesture(continued = false) {
     const pts = [...pointers.values()];
+    const prev = gesture;
     gesture = null;
+    guides = null;
     if (!pts.length) return;
+    const { w: W, h: H } = F();
+    const one = pts.length === 1;
+
     if (tab === 'image' && img && imgT) {
-      if (pts.length === 1) {
-        gesture = { type: 'pan', p0: pts[0], t0: { ...imgT } };
-      } else {
-        const [a, b] = pts;
-        gesture = {
-          type: 'pinch', t0: { ...imgT },
-          m0: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
-          d0: Math.hypot(b.x - a.x, b.y - a.y) || 1,
-          a0: Math.atan2(b.y - a.y, b.x - a.x),
-        };
-      }
+      gesture = one
+        ? { type: 'pan', p0: pts[0], t0: { ...imgT }, live: continued }
+        : { type: 'pinch', t0: { ...imgT }, f0: twoFingers(pts), live: true };
     } else if (tab === 'stickers') {
-      const { w: W, h: H } = F();
-      if (pts.length === 1) {
-        const hit = stickerAt(pts[0]);
-        const wasSelected = !!hit && hit.id === selectedStickerId;
-        if (hit && !wasSelected) selectSticker(hit.id);
+      if (one) {
+        const hit = continued ? null : stickerAt(pts[0]);
         // inget under fingret? flytta den valda stickern ändå
         const st = hit || selectedSticker();
-        gesture = st ? { type: 'st-pan', st, p0: pts[0], x0: st.x * W, y0: st.y * H, wasSelected, hit: !!hit } : null;
+        if (st) gesture = { type: 'st-pan', st, hit: !!hit, p0: pts[0], x0: st.x * W, y0: st.y * H, live: continued, t: Date.now(), selBefore: selectedStickerId };
       } else {
-        const [a, b] = pts;
-        const m0 = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-        // två fingrar: påverka vald sticker (eller den som ligger under fingrarna)
-        const st = selectedSticker() || stickerAt(m0);
+        // Hann första fingret börja dra i en annan sticker innan andra fingret kom ner? Backa det.
+        if (prev && prev.type === 'st-pan' && prev.live && prev.selBefore && prev.selBefore !== prev.st.id && Date.now() - prev.t < 350) {
+          prev.st.x = prev.x0 / W; prev.st.y = prev.y0 / H;
+          selectSticker(prev.selBefore);
+        }
+        const f0 = twoFingers(pts);
+        // två fingrar gäller alltid den valda stickern (annars den som ligger under fingrarna)
+        const st = selectedSticker() || stickerAt(f0.m) || stickerAt(pts[0]) || stickerAt(pts[1]);
         if (st) {
           if (st.id !== selectedStickerId) selectSticker(st.id);
-          gesture = {
-            type: 'st-pinch', st, m0,
-            t0: { x: st.x * W, y: st.y * H, s: st.s, r: st.r },
-            d0: Math.hypot(b.x - a.x, b.y - a.y) || 1,
-            a0: Math.atan2(b.y - a.y, b.x - a.x),
-          };
+          gesture = { type: 'st-pinch', st, f0, t0: { x: st.x * W, y: st.y * H, s: st.s, r: st.r }, live: true };
         }
       }
-    } else if (tab === 'text' && pts.length === 1) {
-      const bar = barAt(pts[0]) || state.bars.find((b) => b.id === selectedBarId);
-      if (bar) {
-        if (selectedBarId !== bar.id) { selectedBarId = bar.id; renderBarList(); }
-        gesture = { type: 'bar', bar, p0: pts[0], y0: bar.y };
-        requestDraw();
-      }
+    } else if (tab === 'text' && one) {
+      const bar = (continued ? null : barAt(pts[0])) || state.bars.find((b) => b.id === selectedBarId);
+      if (bar) gesture = { type: 'bar', bar, p0: pts[0], y0: bar.y, live: false };
+    }
+  }
+
+  // Fingret har rört sig så långt att det är en dragning
+  function startDrag(p) {
+    gesture.live = true;
+    gesture.p0 = p; // räkna härifrån, så att inget hoppar till
+    if (gesture.type === 'st-pan' && gesture.st.id !== selectedStickerId) {
+      blurField();
+      selectSticker(gesture.st.id);
+    } else if (gesture.type === 'bar' && gesture.bar.id !== selectedBarId) {
+      blurField();
+      selectedBarId = gesture.bar.id;
+      renderBarList();
     }
   }
 
   function updateGesture() {
     if (!gesture) return;
     const pts = [...pointers.values()];
-    const { h: H } = F();
-    if (gesture.type === 'pan' && pts.length >= 1) {
-      const p = pts[0];
-      imgT.x = gesture.t0.x + (p.x - gesture.p0.x);
-      imgT.y = gesture.t0.y + (p.y - gesture.p0.y);
-    } else if (gesture.type === 'pinch' && pts.length >= 2) {
-      const [a, b] = pts;
-      const m = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-      const d = Math.hypot(b.x - a.x, b.y - a.y) || 1;
-      const ang = Math.atan2(b.y - a.y, b.x - a.x);
-      const k = d / gesture.d0;
-      const da = ang - gesture.a0;
-      const t0 = gesture.t0;
+    const p = pts[0];
+    const { w: W, h: H } = F();
+    const g = gesture;
+    if (!g.live) {
+      if (Math.hypot(p.cx - g.p0.cx, p.cy - g.p0.cy) < DRAG_START) return;
+      startDrag(p);
+    }
+    g.moved = true;
+
+    if (g.type === 'pan') {
+      const x = g.t0.x + (p.x - g.p0.x), y = g.t0.y + (p.y - g.p0.y);
+      const sx = nearCenter(x, W), sy = nearCenter(y, H);
+      if (!g.snap) g.snap = { x: nearCenter(g.t0.x, W), y: nearCenter(g.t0.y, H) };
+      setSnap({ x: sx, y: sy });
+      imgT.x = sx ? W / 2 : x;
+      imgT.y = sy ? H / 2 : y;
+    } else if (g.type === 'pinch' && pts.length >= 2) {
+      const f = twoFingers(pts);
+      const t0 = g.t0;
+      const k = f.d / g.f0.d;
+      const r = straight(t0.r + f.a - g.f0.a);
+      const da = r - t0.r;
       // punkten under fingrarna ska följa med fingrarna
-      const vx = t0.x - gesture.m0.x, vy = t0.y - gesture.m0.y;
+      const vx = t0.x - g.f0.m.x, vy = t0.y - g.f0.m.y;
       const cos = Math.cos(da), sin = Math.sin(da);
-      imgT.x = m.x + k * (vx * cos - vy * sin);
-      imgT.y = m.y + k * (vx * sin + vy * cos);
+      imgT.x = f.m.x + k * (vx * cos - vy * sin);
+      imgT.y = f.m.y + k * (vx * sin + vy * cos);
       imgT.s = Math.max(0.01, t0.s * k);
-      imgT.r = t0.r + da;
-    } else if (gesture.type === 'st-pan' && pts.length >= 1) {
-      const p = pts[0];
-      const { w: W } = F();
-      gesture.st.x = clamp((gesture.x0 + p.x - gesture.p0.x) / W, -0.2, 1.2);
-      gesture.st.y = clamp((gesture.y0 + p.y - gesture.p0.y) / H, -0.2, 1.2);
-    } else if (gesture.type === 'st-pinch' && pts.length >= 2) {
-      const [a, b] = pts;
-      const { w: W } = F();
-      const m = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-      const k = (Math.hypot(b.x - a.x, b.y - a.y) || 1) / gesture.d0;
-      const da = Math.atan2(b.y - a.y, b.x - a.x) - gesture.a0;
-      const t0 = gesture.t0;
+      imgT.r = r;
+      if (!g.snap) g.snap = { r: nearStraight(t0.r) };
+      setSnap({ r: nearStraight(r) ? { x: W / 2, y: H / 2 } : null });
+    } else if (g.type === 'st-pan') {
+      const x = g.x0 + p.x - g.p0.x, y = g.y0 + p.y - g.p0.y;
+      const sx = nearCenter(x, W), sy = nearCenter(y, H);
+      if (!g.snap) g.snap = { x: nearCenter(g.x0, W), y: nearCenter(g.y0, H) };
+      setSnap({ x: sx, y: sy });
+      g.st.x = sx ? 0.5 : clamp(x / W, -0.2, 1.2);
+      g.st.y = sy ? 0.5 : clamp(y / H, -0.2, 1.2);
+      // Papperskorgen: fingret bestämmer om det håller i stickern, annars stickerns mitt
+      const q = g.hit ? p : { x: g.st.x * W, y: g.st.y * H };
+      const over = Math.hypot(q.x - TRASH.x * W, q.y - TRASH.y * H) <= TRASH.r * pxToCanvas();
+      if (over && !trashing) buzz();
+      trashing = over ? g.st : null;
+      trash.classList.add('show');
+      trash.classList.toggle('over', over);
+    } else if (g.type === 'st-pinch' && pts.length >= 2) {
+      const f = twoFingers(pts);
+      const t0 = g.t0;
       // Stickern växer och roterar kring sin egen mitt och följer med när fingrarna flyttas,
       // så det spelar ingen roll var på skärmen man nyper.
-      const ns = clamp(t0.s * k, 0.15, 12);
-      gesture.st.x = clamp((t0.x + m.x - gesture.m0.x) / W, -0.2, 1.2);
-      gesture.st.y = clamp((t0.y + m.y - gesture.m0.y) / H, -0.2, 1.2);
-      gesture.st.s = ns;
-      gesture.st.r = t0.r + da;
-    } else if (gesture.type === 'bar' && pts.length >= 1) {
-      const p = pts[0];
-      const ny = gesture.y0 + (p.y - gesture.p0.y) / H;
-      gesture.bar.y = Math.max(0.03, Math.min(0.97, ny));
+      g.st.x = clamp((t0.x + f.m.x - g.f0.m.x) / W, -0.2, 1.2);
+      g.st.y = clamp((t0.y + f.m.y - g.f0.m.y) / H, -0.2, 1.2);
+      g.st.s = clamp(t0.s * f.d / g.f0.d, 0.15, 12);
+      g.st.r = straight(t0.r + f.a - g.f0.a);
+      if (!g.snap) g.snap = { r: nearStraight(t0.r) };
+      setSnap({ r: nearStraight(g.st.r) ? { x: g.st.x * W, y: g.st.y * H } : null });
+    } else if (g.type === 'bar') {
+      g.bar.y = clamp(g.y0 + (p.y - g.p0.y) / H, 0.03, 0.97);
+    }
+    requestDraw();
+  }
+
+  function hideTrash() {
+    trashing = null;
+    trash.classList.remove('show', 'over');
+  }
+  function cancelGesture() {
+    pointers.clear();
+    gesture = null;
+    guides = null;
+    liveStroke = null;
+    before = null;
+    hideTrash();
+  }
+
+  // ---------- Rita med fingret ----------
+  function penDown(e, p) {
+    if (pointers.size > 1) {
+      // Ett andra finger direkt efter det första: det var ett nyp, inte ett streck
+      if (liveStroke && Date.now() - liveStroke.t < 250) { liveStroke = null; requestDraw(); }
+      return;
+    }
+    const { w: W, h: H } = F();
+    liveStroke = { color: state.pen.color, size: state.pen.size, pts: [[p.x / W, p.y / H]], pid: e.pointerId, t: Date.now() };
+    requestDraw();
+  }
+  function penMove(e) {
+    if (!liveStroke || liveStroke.pid !== e.pointerId) return;
+    const { w: W, h: H } = F();
+    const steps = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+    (steps.length ? steps : [e]).forEach((ev) => {
+      const p = toCanvas(ev);
+      const last = liveStroke.pts[liveStroke.pts.length - 1];
+      if (Math.hypot(p.x - last[0] * W, p.y - last[1] * H) >= 3) liveStroke.pts.push([p.x / W, p.y / H]);
+    });
+    requestDraw();
+  }
+  function penUp(e) {
+    if (!liveStroke || liveStroke.pid !== e.pointerId) return;
+    const { color, size, pts } = liveStroke;
+    liveStroke = null;
+    if (pts.some(([x, y]) => x >= 0 && x <= 1 && y >= 0 && y <= 1)) {
+      checkpoint();
+      strokes.push({ color, size, pts });
+      inkDirty = true;
     }
     requestDraw();
   }
 
   // Gester fungerar i alla redigeringsflikar, även när menyn är nere.
-  const gesturesActive = () => menuOpen || tab === 'stickers' || tab === 'text' || tab === 'image';
+  const gesturesActive = () => menuOpen || tab === 'stickers' || tab === 'text' || tab === 'image' || tab === 'draw';
 
   // Lyssna på hela ytan runt bilden, så att fingrarna får mer plats
   stage.addEventListener('pointerdown', (e) => {
     e.preventDefault();
     const p = toCanvas(e);
-    if (pointers.size === 0) tapCandidate = { cx: p.cx, cy: p.cy, t: Date.now(), p };
+    if (pointers.size === 0) tapCandidate = { cx: p.cx, cy: p.cy, p };
     else tapCandidate = null;
     if (!gesturesActive()) return;
     try { stage.setPointerCapture(e.pointerId); } catch (_) {}
+    if (pointers.size === 0) before = snapshot();
     pointers.set(e.pointerId, p);
+    if (tab === 'draw') { penDown(e, p); return; }
+    if (pointers.size > 1) hideTrash();
+    if (gesture && gesture.moved) before.moved = true;
     beginGesture();
   });
 
   stage.addEventListener('pointermove', (e) => {
     const p = toCanvas(e);
-    if (tapCandidate && Math.hypot(p.cx - tapCandidate.cx, p.cy - tapCandidate.cy) > 8) tapCandidate = null;
+    if (tapCandidate && Math.hypot(p.cx - tapCandidate.cx, p.cy - tapCandidate.cy) > DRAG_START) tapCandidate = null;
     if (!pointers.has(e.pointerId)) return;
     pointers.set(e.pointerId, p);
-    updateGesture();
+    if (tab === 'draw') penMove(e); else updateGesture();
   });
 
   function endPointer(e) {
-    const wasTracked = pointers.delete(e.pointerId);
-    if (wasTracked) {
-      if (gesture && (gesture.type === 'bar' || gesture.type.startsWith('st-'))) persist();
-      lastGesture = gesture;
-      beginGesture(); // fortsätt smidigt med kvarvarande finger
+    if (pointers.delete(e.pointerId)) {
+      if (tab === 'draw') penUp(e);
+      else {
+        if (gesture && gesture.moved && before) before.moved = true;
+        const drop = e.type === 'pointerup' && trashing;
+        const continued = !!gesture && gesture.type.endsWith('pinch');
+        hideTrash();
+        beginGesture(continued); // fortsätt smidigt med kvarvarande finger
+        if (!pointers.size && before && before.moved) {
+          delete before.moved;
+          lastKey = null;
+          pushUndo(before);
+          if (drop) { removeSticker(drop); showHint('Borttagen · ångra med ↶'); }
+          persist();
+        }
+        requestDraw();
+      }
     }
-    if (e.type === 'pointerup' && tapCandidate && pointers.size === 0) {
-      handleTap(tapCandidate.p);
-    }
-    if (pointers.size === 0) tapCandidate = null;
+    if (e.type === 'pointerup' && tapCandidate && pointers.size === 0) handleTap(tapCandidate.p);
+    if (pointers.size === 0) { tapCandidate = null; before = null; }
   }
   stage.addEventListener('pointerup', endPointer);
   stage.addEventListener('pointercancel', endPointer);
@@ -808,12 +1090,18 @@
       const st = stickerAt(p);
       if (!st) {
         // tom yta: avmarkera (eller öppna menyn om inget var markerat)
-        if (selectedStickerId) selectSticker(null);
+        if (selectedStickerId) { blurField(); selectSticker(null); }
         else if (!menuOpen) setMenu(true);
         return;
       }
+      if (st.id !== selectedStickerId) {
+        blurField();
+        selectSticker(st.id);
+        $('.panels').scrollTop = 0;
+        return;
+      }
       // tryck på en redan vald text-sticker: redigera texten
-      if (st.kind === 'text' && lastGesture && lastGesture.st === st && lastGesture.wasSelected) {
+      if (st.kind === 'text') {
         if (!menuOpen) setMenu(true);
         const ta = $('#stText');
         if (ta) { ta.focus(); ta.select(); }
@@ -838,14 +1126,16 @@
       }
       return;
     }
-    if (!menuOpen) { setMenu(true); return; }
+    if (tab === 'draw') return;
     if (!img && tab === 'image') { $('#imageInput').click(); return; }
+    if (!menuOpen) setMenu(true);
   }
 
   // Mushjul på dator: zooma (håll Shift för att rotera)
   canvas.addEventListener('wheel', (e) => {
     if (tab !== 'image' || !img || !imgT) return;
     e.preventDefault();
+    checkpoint('wheel');
     const p = toCanvas(e);
     if (e.shiftKey) {
       const da = (e.deltaY || e.deltaX) * 0.003;
@@ -883,6 +1173,9 @@
     if (t === 'image' && img) showHint('1 finger: flytta · 2 fingrar: zooma & rotera');
     if (t === 'text') showHint('Dra textraderna upp eller ner');
     if (t === 'stickers' && state.stickers.length) showHint('1 finger: flytta · 2 fingrar: storlek & rotera');
+    if (t === 'draw') showHint('Rita med ett finger');
+    $('.panels').scrollTop = 0;
+    document.querySelectorAll('.panel.active textarea').forEach(autoGrow);
     requestDraw();
     requestAnimationFrame(layoutFrame);
   }
@@ -892,26 +1185,33 @@
     menuOpen = open;
     $('#sheet').classList.toggle('open', open);
     $('#toggleLabel').textContent = open ? 'Dölj meny' : 'Visa meny';
-    pointers.clear();
-    gesture = null;
+    cancelGesture();
     requestAnimationFrame(layoutFrame);
     requestDraw();
   }
   $('#toggleMenu').addEventListener('click', () => {
     setMenu(!menuOpen);
-    if (!menuOpen && tab === 'stickers' && selectedStickerId) showHint('Dra var som helst för att flytta · nyp för storlek & rotation');
+    if (!menuOpen && tab === 'stickers' && selectedStickerId) showHint('Dra för att flytta · nyp för storlek & rotation · släpp på 🗑️ för att ta bort');
     else if (!menuOpen && tab === 'text' && selectedBarId) showHint('Dra för att flytta textraden');
+    else if (!menuOpen && tab === 'draw') showHint('Rita med ett finger');
     else if (!menuOpen && tab === 'image' && img) showHint('1 finger: flytta · 2 fingrar: flytta, zooma & rotera');
   });
 
   // ---------- Bild-fliken ----------
+  let imageJob = 0;
   function setMainImage(file) {
-    loadImageFile(file, (im, url) => {
-      if (img && img._url) URL.revokeObjectURL(img._url);
-      im._url = url;
+    const job = ++imageJob;
+    loadImageFile(file, (im) => {
+      if (job !== imageJob) { if (im.close) im.close(); return; } // en nyare bild har valts
+      // spara minne: det går att ångra till förra bilden, men inte längre bak än så
+      const older = undoStack.findLastIndex((h) => h.img && h.img !== img);
+      undoStack = undoStack.slice(older + 1);
+      checkpoint();
+      bitmaps.add(im);
       img = im;
       imgT = null;
       fitImage('cover');
+      historyChanged();
       setTab('image');
     });
   }
@@ -943,10 +1243,11 @@
     if (f) { e.preventDefault(); setMainImage(f); }
   });
 
-  $('#fitCover').addEventListener('click', () => fitImage('cover'));
-  $('#fitContain').addEventListener('click', () => fitImage('contain'));
+  $('#fitCover').addEventListener('click', () => { if (img) { checkpoint(); fitImage('cover'); } });
+  $('#fitContain').addEventListener('click', () => { if (img) { checkpoint(); fitImage('contain'); } });
   const rotateBy = (deg) => {
     if (!imgT) return;
+    checkpoint();
     imgT.r += deg * Math.PI / 180;
     requestDraw();
   };
@@ -954,11 +1255,13 @@
   $('#rotRight').addEventListener('click', () => rotateBy(90));
   $('#straighten').addEventListener('click', () => {
     if (!imgT) return;
+    checkpoint();
     const q = Math.PI / 2;
     imgT.r = Math.round(imgT.r / q) * q;
     requestDraw();
   });
   $('#formatSelect').addEventListener('change', (e) => {
+    checkpoint();
     const { w: oW, h: oH } = F();
     state.format = e.target.value;
     const { w: W, h: H } = F();
@@ -986,9 +1289,12 @@
         el.dataset.id = bar.id;
         const ta = document.createElement('textarea');
         ta.rows = 1;
-        ta.placeholder = 'Skriv text…';
+        ta.placeholder = BAR_HINT;
         ta.addEventListener('input', () => {
-          bar.text = ta.value;
+          const b = state.bars.find((x) => x.id === bar.id);
+          if (!b) return;
+          checkpoint('bar' + b.id);
+          b.text = ta.value;
           autoGrow(ta);
           persist();
           requestDraw();
@@ -1000,10 +1306,11 @@
         });
         const del = document.createElement('button');
         del.type = 'button';
-        del.className = 'btn del';
-        del.textContent = '🗑';
+        del.className = 'btn icon danger';
+        del.textContent = '🗑️';
         del.title = 'Ta bort textrad';
         del.addEventListener('click', () => {
+          checkpoint();
           state.bars = state.bars.filter(b => b.id !== bar.id);
           if (selectedBarId === bar.id) selectedBarId = null;
           renderBarList();
@@ -1021,6 +1328,7 @@
   }
 
   function autoGrow(ta) {
+    if (!ta.offsetParent) return; // syns inte just nu, mäts när fliken öppnas
     ta.style.height = 'auto';
     ta.style.height = Math.min(ta.scrollHeight + 2, 160) + 'px';
   }
@@ -1031,6 +1339,7 @@
     const candidates = [0.62, 0.45, 0.75, 0.3, 0.85, 0.2];
     const y = candidates.find(c => used.every(u => Math.abs(u - c) > 0.08)) ?? 0.5;
     const bar = newBar('', y);
+    checkpoint();
     state.bars.push(bar);
     selectedBarId = bar.id;
     renderBarList();
@@ -1041,6 +1350,7 @@
   });
 
   $('#textSize').addEventListener('input', (e) => {
+    checkpoint('textSize');
     state.textSize = +e.target.value;
     persist();
     requestDraw();
@@ -1061,6 +1371,7 @@
   }
 
   function addSticker(props) {
+    checkpoint();
     const n = state.stickers.length;
     const st = cleanSticker({
       x: 0.5 + ((n % 3) - 1) * 0.12, y: 0.42 + ((n % 4) - 1.5) * 0.06,
@@ -1080,9 +1391,14 @@
     if (!st) return;
     const isText = st.kind === 'text';
     $('#stTextOnly').hidden = !isText;
-    if (!isText) return;
     const ta = $('#stText');
-    if (document.activeElement !== ta) ta.value = st.text;
+    ta.hidden = !isText;
+    $('#stEmoji').hidden = isText;
+    $('#stEmoji').textContent = isText ? '' : st.text;
+    if (!isText) return;
+    // skriv inte över medan man skriver i samma sticker, men byt alltid när en annan väljs
+    if (document.activeElement !== ta || ta.dataset.id !== String(st.id)) ta.value = st.text;
+    ta.dataset.id = st.id;
     autoGrow(ta);
     document.querySelectorAll('#stFonts .chip').forEach((b) => b.classList.toggle('active', b.dataset.id === st.font));
     document.querySelectorAll('#stStyles .chip').forEach((b) => b.classList.toggle('active', b.dataset.id === st.style));
@@ -1090,9 +1406,10 @@
     $('#stColorCustom').value = st.color;
   }
 
-  function changeSelected(fn) {
+  function changeSelected(fn, key) {
     const st = selectedSticker();
     if (!st) return;
+    checkpoint(key && key + st.id);
     fn(st);
     persist();
     renderStickerPanel();
@@ -1135,24 +1452,28 @@
       styles.appendChild(b);
     });
 
-    const colors = $('#stColors');
+    colorRow($('#stColors'), 'stColorCustom', (col) => changeSelected((st) => { st.color = col; }, 'color'));
+  })();
+
+  // Rad med färgprickar och en egen färgväljare sist
+  function colorRow(box, customId, pick) {
     COLORS.forEach((col) => {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'swatch';
       b.dataset.color = col;
       b.style.background = col;
-      b.title = col;
-      b.addEventListener('click', () => changeSelected((st) => { st.color = col; }));
-      colors.appendChild(b);
+      b.setAttribute('aria-label', 'Färg ' + col);
+      b.addEventListener('click', () => pick(col));
+      box.appendChild(b);
     });
     const custom = document.createElement('input');
     custom.type = 'color';
-    custom.id = 'stColorCustom';
-    custom.title = 'Egen färg';
-    custom.addEventListener('input', () => changeSelected((st) => { st.color = custom.value; }));
-    colors.appendChild(custom);
-  })();
+    custom.id = customId;
+    custom.setAttribute('aria-label', 'Egen färg');
+    custom.addEventListener('input', () => pick(custom.value));
+    box.appendChild(custom);
+  }
 
   $('#addTextSticker').addEventListener('click', () => {
     addSticker({ kind: 'text', text: 'Text' });
@@ -1163,6 +1484,7 @@
   $('#stText').addEventListener('input', (e) => {
     const st = selectedSticker();
     if (!st) return;
+    checkpoint('sticker' + st.id);
     st.text = e.target.value;
     autoGrow(e.target);
     persist();
@@ -1182,6 +1504,7 @@
   $('#stFront').addEventListener('click', () => {
     const st = selectedSticker();
     if (!st) return;
+    checkpoint();
     state.stickers = state.stickers.filter((x) => x !== st).concat(st);
     persist();
     requestDraw();
@@ -1189,21 +1512,61 @@
   $('#stDel').addEventListener('click', () => {
     const st = selectedSticker();
     if (!st) return;
+    checkpoint();
+    removeSticker(st);
+  });
+  function removeSticker(st) {
     state.stickers = state.stickers.filter((x) => x !== st);
     persist();
-    selectSticker(null);
+    if (selectedStickerId === st.id) selectSticker(null);
+    requestDraw();
+  }
+
+  // ---------- Rita-fliken ----------
+  function showPenDot() {
+    const { color, size } = state.pen;
+    const px = Math.max(2, size / 1080 * frame.clientWidth) + 'px'; // samma tjocklek som i förhandsvisningen
+    Object.assign($('#penDot').style, { width: px, height: px, background: color });
+    document.querySelectorAll('#penColors .swatch').forEach((b) => b.classList.toggle('active', b.dataset.color === color));
+  }
+  colorRow($('#penColors'), 'penColorCustom', (col) => { state.pen.color = col; persist(); showPenDot(); });
+  $('#penSize').addEventListener('input', (e) => { state.pen.size = +e.target.value; persist(); showPenDot(); });
+  $('#clearDrawing').addEventListener('click', () => {
+    if (!strokes.length) return;
+    checkpoint();
+    strokes = [];
+    inkDirty = true;
+    requestDraw();
   });
 
   // ---------- Avsändare-fliken ----------
-  function bindText(sel, get, set) {
+  const FIELDS = [
+    ['#senderName', 'sender', 'name'], ['#senderTime', 'sender', 'time'], ['#avatarColor', 'sender', 'color'],
+    ['#clock', 'ui', 'clock'], ['#battery', 'ui', 'battery'], ['#placeholder', 'ui', 'placeholder'],
+    ['#showStatus', 'ui', 'status'], ['#showTop', 'ui', 'top'], ['#showBottom', 'ui', 'bottom'],
+  ];
+  FIELDS.forEach(([sel, group, key]) => {
     const el = $(sel);
-    el.value = get();
-    el.addEventListener('input', () => { set(el.value); persist(); requestDraw(); drawAvatarPreview(); });
-  }
-  function bindCheck(sel, get, set) {
-    const el = $(sel);
-    el.checked = get();
-    el.addEventListener('change', () => { set(el.checked); persist(); requestDraw(); });
+    const prop = el.type === 'checkbox' ? 'checked' : 'value';
+    el.addEventListener('input', () => {
+      checkpoint(sel);
+      state[group][key] = el[prop];
+      persist();
+      requestDraw();
+      drawAvatarPreview();
+    });
+  });
+  // Fyller i alla fält från det som gäller just nu (vid start och efter Ångra)
+  function syncFields() {
+    FIELDS.forEach(([sel, group, key]) => {
+      const el = $(sel);
+      el[el.type === 'checkbox' ? 'checked' : 'value'] = state[group][key];
+    });
+    $('#formatSelect').value = state.format;
+    $('#textSize').value = state.textSize;
+    $('#penSize').value = state.pen.size;
+    $('#penColorCustom').value = state.pen.color;
+    showPenDot();
   }
 
   function drawAvatarPreview() {
@@ -1214,7 +1577,7 @@
 
   $('#avatarInput').addEventListener('change', (e) => {
     const file = e.target.files && e.target.files[0];
-    loadImageFile(file, (im, url) => {
+    loadImageFile(file, (im) => {
       // skala ner så den får plats att sparas lokalt
       const size = 256;
       const cv = document.createElement('canvas');
@@ -1223,22 +1586,20 @@
       const s = Math.max(size / im.naturalWidth, size / im.naturalHeight);
       const w = im.naturalWidth * s, h = im.naturalHeight * s;
       c.drawImage(im, (size - w) / 2, (size - h) / 2, w, h);
-      URL.revokeObjectURL(url);
-      const data = cv.toDataURL('image/jpeg', 0.88);
-      const a = new Image();
-      a.onload = () => { avatarImg = a; drawAvatarPreview(); requestDraw(); };
-      a.src = data;
-      state.sender.avatar = data;
+      if (im.close) im.close();
+      checkpoint();
+      state.sender.avatar = cv.toDataURL('image/jpeg', 0.88);
+      loadAvatar();
       persist();
     });
     e.target.value = '';
   });
   $('#avatarClear').addEventListener('click', () => {
-    avatarImg = null;
+    if (!state.sender.avatar) return;
+    checkpoint();
     state.sender.avatar = null;
+    loadAvatar();
     persist();
-    drawAvatarPreview();
-    requestDraw();
   });
 
   // ---------- Spara-fliken ----------
@@ -1304,6 +1665,7 @@
 
   $('#resetAll').addEventListener('click', () => {
     if (!confirm('Vill du rensa allt och börja om?')) return;
+    resetting = true; // så att inget sparas igen när sidan laddas om
     try { localStorage.removeItem(STORE_KEY); } catch (_) {}
     location.reload();
   });
@@ -1311,17 +1673,8 @@
   // ---------- Start ----------
   restore();
 
-  $('#formatSelect').value = state.format;
-  $('#textSize').value = state.textSize;
-  bindText('#senderName', () => state.sender.name, v => state.sender.name = v);
-  bindText('#senderTime', () => state.sender.time, v => state.sender.time = v);
-  bindText('#avatarColor', () => state.sender.color, v => state.sender.color = v);
-  bindText('#clock', () => state.ui.clock, v => state.ui.clock = v);
-  bindText('#battery', () => state.ui.battery, v => state.ui.battery = v);
-  bindText('#placeholder', () => state.ui.placeholder, v => state.ui.placeholder = v);
-  bindCheck('#showStatus', () => state.ui.status, v => state.ui.status = v);
-  bindCheck('#showTop', () => state.ui.top, v => state.ui.top = v);
-  bindCheck('#showBottom', () => state.ui.bottom, v => state.ui.bottom = v);
+  $('#version').textContent = self.APP_VERSION;
+  syncFields();
 
   renderBarList();
   renderStickerPanel();
@@ -1333,8 +1686,46 @@
   new ResizeObserver(() => layoutFrame()).observe(stage);
   window.addEventListener('resize', layoutFrame);
 
-  // Gör appen installerbar och fungerande offline
+  // När tangentbordet är uppe göms flikarna (se style.css)
+  const typing = () => {
+    const el = document.activeElement;
+    document.body.classList.toggle('typing', !!el && (el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && /text|number/.test(el.type))));
+  };
+  document.addEventListener('focusin', typing);
+  document.addEventListener('focusout', () => setTimeout(typing));
+
+  // ---------- Offline & ny version ----------
+  async function setupUpdates() {
+    const sw = navigator.serviceWorker;
+    const reg = await sw.register('sw.js', { updateViaCache: 'none' });
+    const askVersion = (worker) => new Promise((resolve) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = (e) => resolve(e.data);
+      setTimeout(() => resolve(null), 2000);
+      worker.postMessage('version', [ch.port2]);
+    });
+    async function offer() {
+      const worker = reg.waiting;
+      if (!worker) return;
+      // sidan är redan den nya versionen: byt i det tysta
+      if (await askVersion(worker) === self.APP_VERSION) { worker.postMessage('activate'); return; }
+      $('#updateText').textContent = 'Ny version finns. Spara din bild först om du håller på med en.';
+      $('#updateBar').hidden = false;
+    }
+    reg.addEventListener('updatefound', () => {
+      const worker = reg.installing;
+      if (worker) worker.addEventListener('statechange', () => { if (worker.state === 'installed') offer(); });
+    });
+    $('#updateNow').addEventListener('click', () => {
+      sw.addEventListener('controllerchange', () => location.reload(), { once: true });
+      if (reg.waiting) reg.waiting.postMessage('activate'); else location.reload();
+    });
+    $('#updateLater').addEventListener('click', () => { $('#updateBar').hidden = true; });
+    // titta efter ny version varje gång appen tas fram
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update().catch(() => {}); });
+    offer();
+  }
   if (!native && 'serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
-    navigator.serviceWorker.register('sw.js').catch(() => {});
+    setupUpdates().catch(() => {});
   }
 })();

@@ -1,10 +1,9 @@
-# Bygger Android-appen (APK) automatiskt varje gång något laddas upp.
+# Bygger Android-appen (APK). Körs bara när någon startar den själv:
+# fliken Actions -> "Bygg Android-app" -> Run workflow.
 # Färdig APK hamnar under "Releases" i repot.
 name: Bygg Android-app
 
 on:
-  push:
-    branches: [gh-pages]
   workflow_dispatch:
 
 permissions:
@@ -28,7 +27,7 @@ jobs:
       - name: Kopiera in webbappen
         run: |
           mkdir -p android/app/src/main/assets/www
-          cp -r index.html style.css app.js icons fonts android/app/src/main/assets/www/
+          cp -r index.html style.css version.js app.js icons fonts android/app/src/main/assets/www/
 
       - name: Bygg APK
         working-directory: android
