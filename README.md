@@ -13,7 +13,7 @@ En liten webbapp för mobilen där du gör mockup-bilder som ser ut som en motta
 - **Profil:** namn, "tid sedan" (t.ex. *2 min*), profilbild eller en färgad cirkel med initial, klockslag och batteri i statusfältet. Varje del av gränssnittet kan visas eller döljas.
 - **Spara:** bilden blir en PNG i full upplösning (Pixel 9a: 1080 × 2424, eller klassisk 1080 × 1920) utan hjälplinjer. På iPhone väljer du *Dela* och sedan *Spara bild*.
 - **Dölj meny:** när menyn är nere ser du bilden större. Det går fortfarande att flytta, nypa och rita.
-- Dina inställningar (texter, namn, profilbild) sparas i webbläsaren till nästa gång. Själva bilden och det du har ritat sparas inte.
+- **När du stänger appen** nollställs bilden, ritningen, textraderna och stickers. Profilen (namn, profilbild, klockslag med mera), formatet, textstorleken och pennan sparas till nästa gång.
 
 ## Publicera på GitHub Pages (första gången)
 

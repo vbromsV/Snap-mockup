@@ -12,6 +12,7 @@
   };
   const FONT = '-apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial, sans-serif';
   const STORE_KEY = 'snapmockup.v1';
+  const WORK_KEY = 'snapmockup.work';
   const MAX_SIDE = 4096; // största bildstorlek som används (pixlar)
 
   const $ = (s) => document.querySelector(s);
@@ -58,6 +59,8 @@
   let strokes = [];          // ritade streck: { color, size, pts: [[x, y], …] } med x och y som andel av bilden
 
   // ---------- Spara/läsa inställningar lokalt ----------
+  // Bara inställningar sparas (profil, format, textstorlek, penna). Bild, ritning, textrader
+  // och stickers börjar om från noll när appen stängs.
   let persistTimer = null;
   let resetting = false;
   function persistNow() {
@@ -65,8 +68,8 @@
     persistTimer = null;
     if (resetting) return;
     try {
-      // fält som börjar med _ är tillfälliga mått och sparas inte
-      localStorage.setItem(STORE_KEY, JSON.stringify(state, (k, v) => (k[0] === '_' ? undefined : v)));
+      const { bars, stickers, ...settings } = state;
+      localStorage.setItem(STORE_KEY, JSON.stringify(settings));
     } catch (e) { /* t.ex. privat läge – ignorera */ }
   }
   function persist() {
@@ -74,7 +77,14 @@
     persistTimer = setTimeout(persistNow, 300);
   }
   const persistPending = () => { if (persistTimer) persistNow(); };
-  window.addEventListener('pagehide', persistPending);
+  window.addEventListener('pagehide', () => {
+    persistPending();
+    // Delas en bild till appen medan den är öppen laddas sidan om. Då ska texter och stickers
+    // följa med. Det här minnet töms av telefonen när appen stängs.
+    try {
+      if (!resetting) sessionStorage.setItem(WORK_KEY, JSON.stringify({ bars: state.bars, stickers: state.stickers }));
+    } catch (e) { /* ignorera */ }
+  });
   document.addEventListener('visibilitychange', () => { if (document.hidden) persistPending(); });
   function restore() {
     try {
@@ -87,13 +97,23 @@
         sender: { ...d.sender, ...(s.sender || {}) },
         ui: { ...d.ui, ...(s.ui || {}) },
         pen: { ...d.pen, ...(s.pen || {}) },
-        // äldre versioner sparade tipstexten som riktig text
-        bars: Array.isArray(s.bars) ? s.bars.map(b => ({ id: uid++, text: b.text === BAR_HINT ? '' : String(b.text || ''), y: +b.y || 0.5 })) : d.bars,
-        stickers: Array.isArray(s.stickers) ? s.stickers.map(cleanSticker).filter(Boolean) : [],
+        // äldre versioner sparade även textrader och stickers, de ska inte tas med
+        bars: d.bars,
+        stickers: [],
       };
       if (!FORMATS[state.format]) state.format = 'pixel';
       loadAvatar();
     } catch (e) { /* trasig data – kör med standardvärden */ }
+  }
+  // Texter och stickers följer bara med när en bild delas till appen medan den är öppen
+  function restoreWork() {
+    try {
+      const w = JSON.parse(sessionStorage.getItem(WORK_KEY) || 'null');
+      sessionStorage.removeItem(WORK_KEY);
+      if (!w || !/[?&]shared=1/.test(location.search)) return;
+      state.bars = w.bars.map((b) => ({ id: uid++, text: String(b.text || ''), y: +b.y || 0.5 }));
+      state.stickers = w.stickers.map(cleanSticker).filter(Boolean);
+    } catch (e) { /* ignorera */ }
   }
   function loadAvatar() {
     const src = state.sender.avatar;
@@ -1672,6 +1692,8 @@
 
   // ---------- Start ----------
   restore();
+  restoreWork();
+  persist(); // rensar bort texter och stickers som äldre versioner sparat
 
   $('#version').textContent = self.APP_VERSION;
   syncFields();
